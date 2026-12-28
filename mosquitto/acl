@@ -1,0 +1,9 @@
+# The topic must match MQTT_TOPIC (default: shop-status)
+
+# The ESP32 may only publish the shop status (including its last-will message)
+user esp32
+topic write shop-status
+
+# The bot may only read it
+user bot
+topic read shop-status
