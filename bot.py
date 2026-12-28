@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from status_announcer import StatusAnnouncer
+from status_announcer import VALID_STATUSES, StatusAnnouncer, parse_status_payload
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_BOT_TOKEN")
@@ -27,6 +27,9 @@ class ShopConfig(NamedTuple):
     port: int
     topic: str
     channel_id: int
+    username: str
+    password: str
+    state_file: str
 
 
 def load_shop_config() -> ShopConfig | None:
@@ -39,6 +42,9 @@ def load_shop_config() -> ShopConfig | None:
     topic = (os.getenv("MQTT_TOPIC") or "").strip() or "shop-status"
     port_raw = (os.getenv("MQTT_BROKER_PORT") or "").strip() or "1883"
     channel_raw = (os.getenv("DISCORD_CHANNEL_ID") or "").strip()
+    username = (os.getenv("MQTT_USERNAME") or "").strip()
+    password = os.getenv("MQTT_PASSWORD") or ""
+    state_file = (os.getenv("SHOP_STATE_FILE") or "").strip() or "data/shop_state.json"
 
     problems = []
 
@@ -63,11 +69,35 @@ def load_shop_config() -> ShopConfig | None:
         except ValueError:
             problems.append(f"DISCORD_CHANNEL_ID must be a number, got {channel_raw!r}")
 
+    # credentials are optional for a local broker without auth, but must come as a pair
+    if username and not password:
+        problems.append("MQTT_USERNAME is set but MQTT_PASSWORD is not")
+    if password and not username:
+        problems.append("MQTT_PASSWORD is set but MQTT_USERNAME is not")
+
     if problems:
         print("[shop] shop status feature disabled: " + "; ".join(problems))
         return None
 
-    return ShopConfig(host, port, topic, channel_id)
+    return ShopConfig(host, port, topic, channel_id, username, password, state_file)
+
+
+def load_last_announced(path: str) -> str | None:
+    """What Discord was last known to show, so a restart can reconcile with the switch."""
+    try:
+        with open(path, "r") as f:
+            status = json.load(f).get("announced")
+    except (FileNotFoundError, ValueError, AttributeError):
+        return None
+    return status if status in VALID_STATUSES else None
+
+
+def save_last_announced(path: str, status: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"announced": status}, f)
+    os.replace(tmp, path)
 
 
 # load competitions from file
@@ -158,6 +188,10 @@ def build_status_embed(status: str, rssi: int | None) -> discord.Embed:
     elif status_key == "CLOSED":
         title = "🔴 The shop is closed"
         color = discord.Color.red()
+    elif status_key == "OFFLINE":
+        # the switch lost power or Wi-Fi, so the last reported state may no longer be true
+        title = "⚪ Shop status unknown (door switch offline)"
+        color = discord.Color.light_grey()
     else:
         title = f"Shop status: {status}"
         color = discord.Color.greyple()
@@ -186,20 +220,11 @@ def on_mqtt_disconnect(client, userdata, disconnect_flags, reason_code, properti
 
 
 def on_mqtt_message(client, userdata, msg):
-    # Runs in paho's thread: parse here, then hand off to the Discord event loop.
-    payload = msg.payload.decode(errors="replace")
-    try:
-        data = json.loads(payload)
-        status = data.get("shop-status")
-        rssi = data.get("rssi")
-    except (json.JSONDecodeError, AttributeError):
-        status = payload
-        rssi = None
-
+    # Runs in paho's thread: validate here, then hand off to the Discord event loop.
+    status, rssi = parse_status_payload(msg.payload)
     if status is None:
+        print(f"[mqtt] ignoring invalid payload: {msg.payload[:50]!r}")
         return
-
-    status = str(status).strip().upper()
 
     try:
         main_loop.call_soon_threadsafe(announcer.update, status, rssi)
@@ -209,6 +234,8 @@ def on_mqtt_message(client, userdata, msg):
 
 def start_mqtt_client(config: ShopConfig):
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="discord-bot-subscriber")
+    if config.username:
+        client.username_pw_set(config.username, config.password)
     client.on_connect = on_mqtt_connect
     client.on_disconnect = on_mqtt_disconnect
     client.on_message = on_mqtt_message
@@ -240,7 +267,11 @@ async def start_shop_feature():
         await channel.send(embed=build_status_embed(status, rssi))
         print(f"[discord] sent status message: {status}")
 
-    announcer = StatusAnnouncer(send_status)
+    announcer = StatusAnnouncer(
+        send_status,
+        last_announced=load_last_announced(config.state_file),
+        on_announced=lambda status: save_last_announced(config.state_file, status),
+    )
     announcer.start()
     mqtt_client = start_mqtt_client(config)
 
